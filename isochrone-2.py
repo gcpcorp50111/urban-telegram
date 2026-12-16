@@ -26,12 +26,13 @@ class USER_CONFIG:
     COLOR_TOLERANCE = 40.0 #顏色容許誤差值
 
     #分析參數
-    PIXELS_PER_MINUTE = 200.0       #1分鐘走多少像素
     METERS_PER_PIXEL = 0.8          #1像素距離多少公尺
+    WALK_SPEED_M_PER_MIN = 80.0     #步行速度(公尺/分)，一般成人約75~80，長者約60
+    PIXELS_PER_MINUTE = WALK_SPEED_M_PER_MIN / METERS_PER_PIXEL  #由步速與比例尺自動換算，勿直接修改
     MAX_VISUAL_TIME = 15.0          #熱力圖最大顯示分鐘數(與下同)
     LEVELS = [1, 3, 5, 8, 10, 15]   #顯示熱力圖等時圈分鐘數
-    PENALTY_BASE = 0.5         
-    PENALTY_FACTOR = 0.06      
+    PENALTY_BASE = 0.5              #過一次斑馬線的起跳等待時間(分鐘)
+    PENALTY_FACTOR = 0.06           #每公尺斑馬線長度增加的等待時間(分鐘)
 
 #=========================================================================
 
@@ -75,25 +76,33 @@ def run_analysis_pipeline(image_path, output_folder, run_name):     #執行單�
 
     labeled_portals, num_portals = label(mask_portal, return_num=True, connectivity=2)      #斑馬線的權重計算
     props = regionprops(labeled_portals)
-    penalty_dict = {}
+    penalty_dict = {}                                                                       #每條斑馬線過一次要多花的分鐘數
+    portal_cost = np.ones(num_portals + 1)                                                  #每條斑馬線的「每像素成本」，依標籤編號查表
     for p in props:
-        length_m = p.major_axis_length * cfg.METERS_PER_PIXEL
+        length_px = max(p.major_axis_length, 1.0)
+        length_m = length_px * cfg.METERS_PER_PIXEL
         penalty_dict[p.label] = cfg.PENALTY_BASE + (length_m * cfg.PENALTY_FACTOR)          #等待時間=Base+(長度公尺*Factor)
+        #把等待時間平均攤到斑馬線長度上：橫越整條斑馬線時，剛好多出 penalty_dict 的分鐘數
+        #(MCP 的成本是逐像素累加，若直接把分鐘數當成每像素成本，等待時間會被大幅低估)
+        portal_cost[p.label] = 1.0 + penalty_dict[p.label] * cfg.PIXELS_PER_MINUTE / length_px
 
     print(f"[{run_name}] 偵測到 {num_portals} 條傳送門")                                     #告訴你有幾條斑馬線，之後再針對起點附近的計算時間
 
-    costs_start = np.full(img_rgb.shape[:2], 100000.0)                                      #偵測有效起點，不能在建築物和馬路裡面 
-    costs_start[mask_plaza] = 1.0
-    costs_start[mask_alley] = 1.0
-    costs_start[mask_bridge] = 1.0
-    mcp = MCP_Geometric(costs_start)                                                        #MCP_Geometric是skimage裡面的演算法，像在起點倒了一桶水
-    cum_costs, _ = mcp.find_costs([cfg.START_POINT])                                        #每一個點累積了多少成本，大於1000會流不動
-    
-    if cum_costs[cfg.START_POINT[0], cfg.START_POINT[1]] > 1000:
+    costs_walk = np.full(img_rgb.shape[:2], np.inf)                                         #np.inf=完全不可通行(建築物、大馬路)，不會被「穿牆」
+    costs_walk[mask_plaza] = 1.0
+    costs_walk[mask_alley] = 1.0
+    costs_walk[mask_bridge] = 1.0
+
+    sy, sx = cfg.START_POINT                                                                #偵測有效起點，不能在建築物和馬路裡面
+    h, w = costs_walk.shape
+    if not (0 <= sy < h and 0 <= sx < w) or not np.isfinite(costs_walk[sy, sx]):
         print(f" [{run_name}] 起點 ({cfg.START_POINT}) 落在無效區域，請調整起點位置後重試。")
         return None
 
-    mask_start_rough = (cum_costs < 1000)                                                   #用1000為流動成本過濾出與起點相連的斑馬線
+    mcp = MCP_Geometric(costs_walk)                                                         #MCP_Geometric是skimage裡面的演算法，像在起點倒了一桶水
+    cum_costs, _ = mcp.find_costs([cfg.START_POINT])                                        #每一個點累積了多少成本，走不到的地方是 inf
+
+    mask_start_rough = np.isfinite(cum_costs)                                               #不過斑馬線就走得到的範圍，用來找與起點相連的斑馬線
     labels_rough, _ = label(mask_start_rough, return_num=True, connectivity=1)
     start_id = labels_rough[cfg.START_POINT[0], cfg.START_POINT[1]]
     mask_start_strict = (labels_rough == start_id)              
@@ -106,38 +115,29 @@ def run_analysis_pipeline(image_path, output_folder, run_name):     #執行單�
             
     print(f"[{run_name}] 起點連接分支: {len(connected_ids)} 條")
 
-    final_min_map = np.full(img_rgb.shape[:2], np.inf)              #開始分支模擬
-    loop_ids = connected_ids if len(connected_ids) > 0 else []
+    is_portal = labeled_portals > 0
+    costs_all = costs_walk.copy()                                   #所有斑馬線都打開的成本圖
+    costs_all[is_portal] = portal_cost[labeled_portals[is_portal]]
 
-    for idx, active_id in enumerate(loop_ids):    #開始用迴圈一條條算每條路徑的走法
-        costs = np.full(img_rgb.shape[:2], 100000.0)
-        costs[mask_plaza] = 1.0
-        costs[mask_alley] = 1.0
-        costs[mask_bridge] = 1.0
-        
-        for p in props:
-            pid = p.label
-            p_mask = (labeled_portals == pid)
-            if pid == active_id:
-                costs[p_mask] = penalty_dict[pid] #用三個IF/ELSE將選中的斑馬線(active_id)打開
-            elif pid in connected_ids:
-                costs[p_mask] = 100000.0          #同樣相連但不選擇的斑馬線關掉
-            else:
-                costs[p_mask] = penalty_dict[pid] #遠方的斑馬線還是可以繞遠路過去走，也打開
-        
+    for active_id in connected_ids:               #分支圖(診斷用)：一次只開一條與起點相連的斑馬線，看它服務哪些範圍
+        costs = costs_all.copy()
+        closed = [pid for pid in connected_ids if pid != active_id]
+        costs[np.isin(labeled_portals, closed)] = np.inf    #同樣相連但不選擇的斑馬線關掉；遠方的斑馬線仍可繞路使用
+
         mcp = MCP_Geometric(costs)                #設定好門的開關後，開始計算路徑需要的時間
         cum, _ = mcp.find_costs([cfg.START_POINT])
         t_map = cum / cfg.PIXELS_PER_MINUTE
-        
-        update = t_map < final_min_map            #如果走這個路徑所需時間比之前迴圈的還快，就更新final_min_map紀錄
-        final_min_map[update] = t_map[update]
-        
+
         plot_heatmap(img_gray, t_map, mask_portal, active_id,               #想看到每分支的圖都跑出來
-                     f"{output_folder}/Branch_Portal_{active_id:02d}.png", 
+                     f"{output_folder}/Branch_Portal_{active_id:02d}.png",
                      title=f"{run_name}: Branch #{active_id}")
 
-    plot_heatmap(img_gray, final_min_map, mask_portal, None,                #以最小時間的紀錄生成最終疊圖
-                 f"{output_folder}/FINAL_Stacked.png", 
+    mcp = MCP_Geometric(costs_all)                #最終圖：所有斑馬線都可走，求真正的最短步行時間
+    cum, _ = mcp.find_costs([cfg.START_POINT])
+    final_min_map = cum / cfg.PIXELS_PER_MINUTE
+
+    plot_heatmap(img_gray, final_min_map, mask_portal, None,                #以最短時間生成最終圖
+                 f"{output_folder}/FINAL_Stacked.png",
                  title=f"{run_name}: Final Stacked Analysis")
     
     return final_min_map
@@ -145,7 +145,7 @@ def run_analysis_pipeline(image_path, output_folder, run_name):     #執行單�
 def plot_heatmap(img_gray, time_map, mask_portal, active_id, save_path, title):
     cfg = USER_CONFIG
     
-    reachable = (time_map < 1000)
+    reachable = np.isfinite(time_map)
     vis_mask = binary_erosion(reachable, disk(2)) & (~mask_portal)
     vis_data = time_map.copy()                                                      #把走不到的地方挖空(nan),畫圖時變透明
     vis_data[~vis_mask] = np.nan
@@ -183,10 +183,12 @@ def generate_comparison_map(map_before, map_after, save_path):                  
     t_before = map_before.copy()
     t_after = map_after.copy()
     
-    mask_new_access = (t_before > 1000) & (t_after < 1000)                          #標記新可達區域
+    mask_new_access = ~np.isfinite(t_before) & np.isfinite(t_after)                          #標記新可達區域
     
-    diff = t_before - t_after
-    mask_significant = (np.abs(diff) > 0.5) & (t_before < 1000) & (t_after < 1000)
+    both = np.isfinite(t_before) & np.isfinite(t_after)
+    diff = np.zeros_like(t_before)
+    diff[both] = t_before[both] - t_after[both]
+    mask_significant = (np.abs(diff) > 0.5) & both
     
     fig, ax = plt.subplots(figsize=(12, 12))
     ax.imshow(np.ones_like(t_before), cmap='gray')

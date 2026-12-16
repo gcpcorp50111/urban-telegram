@@ -30,7 +30,8 @@
 * **`COLOR_TOLERANCE`**: 顏色容許誤差。預設 `40`。如果圖片有雜訊或顏色不純，可調高此數值。
 ![site_existing範例圖片](https://img1.pixhost.to/images/11412/680613415_site_existing.jpg)
 ### 3. 分析參數
-* **`PIXELS_PER_MINUTE`**: 步行速度換算。(圖面1分鐘步行距離的像素長度)。
+* **`WALK_SPEED_M_PER_MIN`**: 步行速度(公尺/分)。一般成人約75~80，長者約60。
+* **`PIXELS_PER_MINUTE`**: 由步速與比例尺自動換算(圖面1分鐘步行距離的像素長度)，不需手動修改。
 * **`METERS_PER_PIXEL`**: 比例尺。(真實距離/圖面像素)
 * **`MAX_VISUAL_TIME`**: 熱力圖最大顯示分鐘數(與下列數列最大值同)
 * **`LEVELS`**: 等時圈的分鐘數設定，例如[1, 3, 5, 8, 10, 15] 代表會在這些時間點畫白線。
