@@ -118,7 +118,9 @@
                         <input type="number" id="cal-dist" value="100" class="w-full border rounded px-1 py-1 text-xs">
                     </div>
                     <div>
-                        <label class="text-[10px] text-gray-500 block">步行速度 (m/min)</label>
+                        <label class="text-[10px] text-gray-500 block">使用者類型</label>
+                        <select id="user-profile" class="w-full border rounded px-1 py-1 text-xs"><option value="general">一般成人</option><option value="elderly">長者</option><option value="wheelchair">輪椅</option></select>
+                        <label class="text-[10px] text-gray-500 block mt-1">步行速度 (m/min)</label>
                         <input type="number" id="walk-speed" value="80" class="w-full border rounded px-1 py-1 text-xs">
                     </div>
                 </div>
@@ -133,7 +135,7 @@
 
             <div class="space-y-2">
                 <h3 class="text-xs font-bold text-gray-400 uppercase tracking-wider">4. 等時圈 (分鐘)</h3>
-                <input type="text" id="levels-input" value="1, 3, 5, 8, 10, 15" class="w-full border rounded px-2 py-1 text-xs font-mono" placeholder="以逗號分隔">
+                <input type="text" id="levels-input" value="1, 3, 5, 8, 10, 15, 20" class="w-full border rounded px-2 py-1 text-xs font-mono" placeholder="以逗號分隔">
                 
                 <div class="px-1">
                     <div class="range-track" id="levels-track"></div>
@@ -343,6 +345,12 @@ def run_pipeline_step(img_b64, start_point_proxy, config_proxy, step_name):
     mpp = config['mpp']
     ppm = config['ppm']
     levels = config['levels'] 
+    profile = config.get('profile', 'general')
+    stairs_ok = profile != 'wheelchair'                 # wheelchair users cannot use stairs
+    speed_factor = {'PLAZA': 1.0, 'ALLEY': 0.9, 'STAIRS': 0.5}
+    crossing_model = config.get('crossing_model', 'linear')
+    signal_cycle_s, signal_red_s = 120.0, 80.0
+    gate_px = 10.0
     max_time = max(levels) if levels else 30.0
 
     # Load Image
@@ -358,10 +366,12 @@ def run_pipeline_step(img_b64, start_point_proxy, config_proxy, step_name):
     mask_road = get_mask(pal['ROAD'])
     mask_plaza = get_mask(pal['PLAZA'])
     mask_portal = get_mask(pal['PORTAL'])
+    mask_stairs = get_mask(pal.get('STAIRS', [0, 112, 192]))
     
     # Mutual exclusion
-    mask_road = mask_road & (~mask_wall) & (~mask_portal) & (~mask_plaza)
-    mask_plaza = mask_plaza & (~mask_wall) & (~mask_portal)
+    mask_stairs = mask_stairs & (~mask_wall) & (~mask_portal)
+    mask_road = mask_road & (~mask_wall) & (~mask_portal) & (~mask_plaza) & (~mask_stairs)
+    mask_plaza = mask_plaza & (~mask_wall) & (~mask_portal) & (~mask_stairs)
     mask_portal = remove_small_objects(mask_portal, min_size=30)
     
     img_gray = 0.299 * img_rgb[:,:,0] + 0.587 * img_rgb[:,:,1] + 0.114 * img_rgb[:,:,2]
@@ -382,18 +392,29 @@ def run_pipeline_step(img_b64, start_point_proxy, config_proxy, step_name):
     penalty_dict = {}
     base_pen = 0.5
     fact_pen = 0.06
-    portal_cost = np.ones(num_portals + 1)
+    portal_cost_map = np.ones(img_rgb.shape[:2])
     for p in props:
-        length_px = max(p.major_axis_length, 1.0)
-        length_m = length_px * mpp
-        penalty_dict[p.label] = base_pen + (length_m * fact_pen)
-        portal_cost[p.label] = 1.0 + penalty_dict[p.label] * ppm / length_px
+        # Crossing direction = major axis; measure true length and find the midline
+        r0, c0 = p.centroid
+        dr, dc = np.cos(p.orientation), np.sin(p.orientation)
+        t = (p.coords[:, 0] - r0) * dr + (p.coords[:, 1] - c0) * dc
+        length_px = max(t.max() - t.min() + 1.0, 1.0)
+        if crossing_model == 'signal':
+            penalty_dict[p.label] = (signal_red_s ** 2) / (2.0 * signal_cycle_s) / 60.0
+        else:
+            penalty_dict[p.label] = base_pen + (length_px * mpp * fact_pen)
+        # Wait is charged once per crossing on a gate band across the midline
+        gw = min(gate_px, length_px / 2.0)
+        gate = np.abs(t - np.median(t)) <= gw / 2.0
+        portal_cost_map[p.coords[gate, 0], p.coords[gate, 1]] = 1.0 + penalty_dict[p.label] * ppm / gw
 
     # 4. Start Check
     costs_start = np.full(img_rgb.shape[:2], np.inf)
-    costs_start[mask_plaza] = 1.0
-    costs_start[mask_alley] = 1.0
+    costs_start[mask_plaza] = 1.0 / speed_factor['PLAZA']
+    costs_start[mask_alley] = 1.0 / speed_factor['ALLEY']
     costs_start[mask_bridge] = 1.0
+    if stairs_ok:
+        costs_start[mask_stairs] = 1.0 / speed_factor['STAIRS']
     
     sy, sx = start_point
     h, w = costs_start.shape
@@ -446,7 +467,7 @@ def run_pipeline_step(img_b64, start_point_proxy, config_proxy, step_name):
 
     is_portal = labeled_portals > 0
     costs_all = costs_start.copy()
-    costs_all[is_portal] = portal_cost[labeled_portals[is_portal]]
+    costs_all[is_portal] = portal_cost_map[is_portal]
     loop_ids = conn_ids if conn_ids else []
     
     for active_id in loop_ids:
@@ -536,10 +557,14 @@ def main_process(img1, img2, start, conf):
             },
             startX: 500, startY: 1100,
             mpp: 0.8, ppm: 100.0,
-            levels: [1, 3, 5, 8, 10, 15]
+            levels: [1, 3, 5, 8, 10, 15, 20]
         };
 
         document.addEventListener('DOMContentLoaded', async () => {
+            const profileSpeed = { general: 80, elderly: 60, wheelchair: 70 };
+            document.getElementById('user-profile').addEventListener('change', (e) => {
+                document.getElementById('walk-speed').value = profileSpeed[e.target.value] || 80;
+            });
             lucide.createIcons();
             initColorUI();
             updateLevelUI();
@@ -787,6 +812,7 @@ def main_process(img1, img2, start, conf):
                     tolerance: parseInt(document.getElementById('color-tolerance').value),
                     mpp: config.mpp,
                     ppm: (parseFloat(document.getElementById('walk-speed').value) || 80) / config.mpp,
+                    profile: document.getElementById('user-profile').value,
                     levels: config.levels
                 };
 
