@@ -141,6 +141,7 @@
                     <div class="range-track" id="levels-track"></div>
                 </div>
                 <p class="text-[10px] text-gray-400 text-right">最大時間: <span id="max-time-disp">15</span> 分鐘</p>
+                <label class="flex items-center gap-2 text-[10px] text-gray-500"><input type="checkbox" id="branch-maps" checked> 輸出分支圖（每條斑馬線各一張，關掉可省時間）</label>
             </div>
 
             <hr class="border-gray-100">
@@ -273,6 +274,7 @@
                     </div>
                     <div class="flex-1 p-6 overflow-y-auto">
                         <div id="tab-existing" class="tab-content h-full flex flex-col gap-4">
+                            <div id="areas-existing" class="text-xs"></div>
                             <div class="flex justify-between items-center">
                                 <h3 class="font-bold">現況：分支模擬</h3>
                                 <a id="dl-existing" class="text-blue-600 text-xs hover:underline cursor-pointer">下載</a>
@@ -288,6 +290,7 @@
                             </div>
                         </div>
                         <div id="tab-proposed" class="tab-content hidden h-full flex flex-col gap-4">
+                            <div id="areas-proposed" class="text-xs"></div>
                             <div class="flex justify-between items-center">
                                 <h3 class="font-bold">設計後：分支模擬</h3>
                                 <a id="dl-proposed" class="text-blue-600 text-xs hover:underline cursor-pointer">下載</a>
@@ -303,6 +306,7 @@
                             </div>
                         </div>
                         <div id="tab-compare" class="tab-content hidden h-full flex flex-col gap-4">
+                            <div id="compare-stats" class="text-xs"></div>
                             <div class="flex justify-between items-center">
                                 <h3 class="font-bold">效益比較</h3>
                                 <a id="dl-compare" class="text-blue-600 text-xs hover:underline cursor-pointer">下載</a>
@@ -326,218 +330,88 @@
     </div>
 
     <script type="text/python" id="python-script">
-import io, base64, numpy as np, matplotlib.pyplot as plt
+import base64
+import io
+import sys
+
 import matplotlib
 matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
 from skimage import io as skio
-from skimage.graph import MCP_Geometric
-from skimage.morphology import remove_small_objects, binary_opening, disk, binary_erosion, binary_dilation
-from skimage.measure import label, regionprops
-from scipy.ndimage import distance_transform_edt
+
+# isochrone_core.py / isochrone_plot.py are fetched by the page and written to /home/pyodide before this runs
+if '/home/pyodide' not in sys.path:
+    sys.path.insert(0, '/home/pyodide')
+import isochrone_core as core
+import isochrone_plot as iplot
+
+def to_py(value):
+    convert = getattr(value, 'to_py', None)
+    return convert() if convert else value
+
+def image_array(data_url):
+    encoded = data_url.split(',', 1)[-1]
+    return skio.imread(io.BytesIO(base64.b64decode(encoded)))
+
+def params_from_config(config):
+    return core.default_params(
+        palette=config['palette'],
+        tolerance=config['tolerance'],
+        mpp=config['mpp'],
+        ppm=config['ppm'],
+        stairs_ok=config.get('profile', 'general') != 'wheelchair',
+    )
+
+def figure_to_b64(fig):
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format='png', bbox_inches='tight', dpi=100)
+    plt.close(fig)
+    return base64.b64encode(buffer.getvalue()).decode('ascii')
 
 def run_pipeline_step(img_b64, start_point_proxy, config_proxy, step_name):
-    config = config_proxy.to_py()
-    start_point = start_point_proxy.to_py()
-
-    # Unpack config
-    pal = config['palette']
-    tol = config['tolerance']
-    mpp = config['mpp']
-    ppm = config['ppm']
-    levels = config['levels'] 
-    profile = config.get('profile', 'general')
-    stairs_ok = profile != 'wheelchair'                 # wheelchair users cannot use stairs
-    speed_factor = {'PLAZA': 1.0, 'ALLEY': 0.9, 'STAIRS': 0.5}
-    crossing_model = config.get('crossing_model', 'linear')
-    signal_cycle_s, signal_red_s = 120.0, 80.0
-    gate_px = 10.0
-    max_time = max(levels) if levels else 30.0
-
-    # Load Image
-    img_data = base64.b64decode(img_b64.split(',')[1])
-    img_rgb = skio.imread(io.BytesIO(img_data))
-    if img_rgb.shape[-1] == 4: img_rgb = img_rgb[..., :3]
-
-    # 1. Color Masking
-    def get_mask(target):
-        return np.linalg.norm(img_rgb - np.array(target), axis=2) < tol
-
-    mask_wall = get_mask(pal['WALL'])
-    mask_road = get_mask(pal['ROAD'])
-    mask_plaza = get_mask(pal['PLAZA'])
-    mask_portal = get_mask(pal['PORTAL'])
-    mask_stairs = get_mask(pal.get('STAIRS', [0, 112, 192]))
-    
-    # Mutual exclusion
-    mask_stairs = mask_stairs & (~mask_wall) & (~mask_portal)
-    mask_road = mask_road & (~mask_wall) & (~mask_portal) & (~mask_plaza) & (~mask_stairs)
-    mask_plaza = mask_plaza & (~mask_wall) & (~mask_portal) & (~mask_stairs)
-    mask_portal = remove_small_objects(mask_portal, min_size=30)
-    
-    img_gray = 0.299 * img_rgb[:,:,0] + 0.587 * img_rgb[:,:,1] + 0.114 * img_rgb[:,:,2]
-
-    # 2. Road & Bridging
-    car_road_radius = (6.0 / 2) / mpp
-    mask_wide_road = binary_opening(mask_road, disk(car_road_radius))
-    mask_alley = mask_road & (~mask_wide_road)
-    
-    mask_valid_dest = mask_plaza | mask_alley
-    dist_dest = distance_transform_edt(~mask_valid_dest)
-    dist_red = distance_transform_edt(~mask_portal)
-    mask_bridge = (dist_dest < 4.0) & (dist_red < 4.0) & (~mask_wall) & (~mask_valid_dest) & (~mask_portal)
-
-    # 3. Portals
-    labeled_portals, num_portals = label(mask_portal, return_num=True, connectivity=2)
-    props = regionprops(labeled_portals)
-    penalty_dict = {}
-    base_pen = 0.5
-    fact_pen = 0.06
-    portal_cost_map = np.ones(img_rgb.shape[:2])
-    for p in props:
-        # Crossing direction = major axis; measure true length and find the midline
-        r0, c0 = p.centroid
-        dr, dc = np.cos(p.orientation), np.sin(p.orientation)
-        t = (p.coords[:, 0] - r0) * dr + (p.coords[:, 1] - c0) * dc
-        length_px = max(t.max() - t.min() + 1.0, 1.0)
-        if crossing_model == 'signal':
-            penalty_dict[p.label] = (signal_red_s ** 2) / (2.0 * signal_cycle_s) / 60.0
-        else:
-            penalty_dict[p.label] = base_pen + (length_px * mpp * fact_pen)
-        # Wait is charged once per crossing on a gate band across the midline
-        gw = min(gate_px, length_px / 2.0)
-        gate = np.abs(t - np.median(t)) <= gw / 2.0
-        portal_cost_map[p.coords[gate, 0], p.coords[gate, 1]] = 1.0 + penalty_dict[p.label] * ppm / gw
-
-    # 4. Start Check
-    costs_start = np.full(img_rgb.shape[:2], np.inf)
-    costs_start[mask_plaza] = 1.0 / speed_factor['PLAZA']
-    costs_start[mask_alley] = 1.0 / speed_factor['ALLEY']
-    costs_start[mask_bridge] = 1.0
-    if stairs_ok:
-        costs_start[mask_stairs] = 1.0 / speed_factor['STAIRS']
-    
-    sy, sx = start_point
-    h, w = costs_start.shape
-    if not (0 <= sy < h and 0 <= sx < w) or not np.isfinite(costs_start[sy, sx]):
-        return {"error": f"{step_name}: 起點落在無效區域"}
-
-    mcp = MCP_Geometric(costs_start)
-    cum_costs, _ = mcp.find_costs([start_point])
-    mask_start = np.isfinite(cum_costs)
-    lbl_start, _ = label(mask_start, return_num=True, connectivity=1)
-    sid = lbl_start[start_point[0], start_point[1]]
-    mask_start_strict = (lbl_start == sid)
-    
-    mask_dilated = binary_dilation(mask_start_strict, disk(4))
-    conn_ids = [p.label for p in props if np.any((labeled_portals == p.label) & mask_dilated)]
-
-    # 5. Branching
-    final_min = np.full(img_rgb.shape[:2], np.inf)
+    config = to_py(config_proxy)
+    start = tuple(int(value) for value in to_py(start_point_proxy))
+    image = image_array(img_b64)
+    params = params_from_config(config)
+    result = core.analyze(image, params, start, branches=config.get('branches', True))
+    if result is None:
+        return {'error': f'{step_name}: 起點落在無效區域'}
+    model = result['model']
+    levels = config['levels']
+    final_img = figure_to_b64(iplot.heatmap_figure(
+        model['img_gray'], result['final'], model['mask_portal'], start,
+        levels, title=step_name, figsize=(8, 8)))
     branches = []
-    
-    # Plot helper
-    def plot_to_b64(time_map, active_id):
-        reachable = np.isfinite(time_map)
-        vis_mask = binary_erosion(reachable, disk(2)) & (~mask_portal)
-        vis_data = time_map.copy()
-        vis_data[~vis_mask] = np.nan
-        
-        fig, ax = plt.subplots(figsize=(8, 8))
-        ax.imshow(img_gray, cmap='gray', alpha=0.4)
-        
-        # Draw portals
-        vis_p = np.zeros(img_gray.shape)
-        vis_p[mask_portal] = 1
-        ax.imshow(vis_p, cmap='spring', alpha=np.where(mask_portal, 0.6, 0.0))
-        
-        cmap = plt.cm.jet
-        cmap.set_bad('none')
-        im = ax.imshow(vis_data, cmap=cmap, alpha=0.6, vmin=0, vmax=max_time)
-        
-        if np.nanmax(vis_data) > 1:
-            ax.contour(vis_data, levels=levels, colors='white', linewidths=0.8, alpha=0.8)
-        
-        ax.plot(start_point[1], start_point[0], 'w*', markersize=10, markeredgecolor='k')
-        ax.axis('off')
-        
-        buf = io.BytesIO()
-        plt.savefig(buf, format='png', bbox_inches='tight', dpi=100)
-        plt.close(fig)
-        return base64.b64encode(buf.getvalue()).decode('utf-8')
-
-    is_portal = labeled_portals > 0
-    costs_all = costs_start.copy()
-    costs_all[is_portal] = portal_cost_map[is_portal]
-    loop_ids = conn_ids if conn_ids else []
-    
-    for active_id in loop_ids:
-        costs = costs_all.copy()
-        closed = [pid for pid in conn_ids if pid != active_id]
-        costs[np.isin(labeled_portals, closed)] = np.inf
-        
-        mcp = MCP_Geometric(costs)
-        cum, _ = mcp.find_costs([start_point])
-        t_map = cum / ppm
-        branches.append({"id": int(active_id), "b64": plot_to_b64(t_map, active_id)})
-
-    mcp = MCP_Geometric(costs_all)
-    cum, _ = mcp.find_costs([start_point])
-    final_min = cum / ppm
-    final_b64 = plot_to_b64(final_min, None)
-    
+    for portal_id, branch_map in result['branches']:
+        branch_img = figure_to_b64(iplot.heatmap_figure(
+            model['img_gray'], branch_map, model['mask_portal'], start,
+            levels, title=f'{step_name} Branch #{portal_id}', figsize=(8, 8)))
+        branches.append({'id': int(portal_id), 'b64': branch_img})
     return {
-        "final_data": final_min, 
-        "final_img": final_b64,
-        "branches": branches
+        'final_data': result['final'],
+        'final_img': final_img,
+        'branches': branches,
+        'areas': core.area_table(result['final'], levels, params['mpp']),
     }
 
-def run_comparison(res1, res2, start_point):
-    t1 = res1['final_data']
-    t2 = res2['final_data']
-    
-    both = np.isfinite(t1) & np.isfinite(t2)
-    mask_new = (~np.isfinite(t1)) & np.isfinite(t2)
-    diff = np.zeros_like(t1)
-    diff[both] = t1[both] - t2[both]
-    mask_sig = (np.abs(diff) > 0.5) & both
-    
-    fig, ax = plt.subplots(figsize=(8, 8))
-    # Simple background
-    ax.imshow(np.zeros_like(t1), cmap='gray', vmin=0, vmax=1) 
-    
-    vis_diff = np.full(diff.shape, np.nan)
-    vis_diff[mask_sig] = diff[mask_sig]
-    ax.imshow(vis_diff, cmap=plt.cm.RdBu, vmin=-5, vmax=5, alpha=0.8)
-    
-    vis_new = np.zeros((*diff.shape, 4))
-    vis_new[mask_new] = [1, 0.84, 0, 0.6]
-    ax.imshow(vis_new)
-    
-    ax.plot(start_point[1], start_point[0], 'k*', markersize=15)
-    ax.axis('off')
-    
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', bbox_inches='tight', dpi=100)
-    plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode('utf-8')
-
 def main_process(img1, img2, start, conf):
-    r1 = run_pipeline_step(img1, start, conf, "Existing")
-    if "error" in r1: return r1
-    r2 = run_pipeline_step(img2, start, conf, "Proposed")
-    if "error" in r2: return r2
-    
-    try:
-        start_py = start.to_py()
-    except:
-        start_py = start 
-
-    comp_img = run_comparison(r1, r2, start_py)
-    
+    config = to_py(conf)
+    start_point = to_py(start)
+    r1 = run_pipeline_step(img1, start_point, config, 'Existing')
+    if 'error' in r1:
+        return r1
+    r2 = run_pipeline_step(img2, start_point, config, 'Proposed')
+    if 'error' in r2:
+        return r2
+    start_point = tuple(int(value) for value in start_point)
+    t1, t2 = r1['final_data'], r2['final_data']
+    compare_figure = iplot.comparison_figure(t1, t2, start_point, figsize=(8, 8))
     return {
-        "existing": {"final": r1['final_img'], "branches": r1['branches']},
-        "proposed": {"final": r2['final_img'], "branches": r2['branches']},
-        "compare": comp_img
+        'existing': {'final': r1['final_img'], 'branches': r1['branches'], 'areas': r1['areas']},
+        'proposed': {'final': r2['final_img'], 'branches': r2['branches'], 'areas': r2['areas']},
+        'compare': figure_to_b64(compare_figure),
+        'compare_stats': core.comparison_stats(t1, t2, params_from_config(config)['mpp'], config['levels']),
     }
     </script>
 
@@ -573,11 +447,23 @@ def main_process(img1, img2, start, conf):
             try {
                 pyodide = await loadPyodide();
                 await pyodide.loadPackage(['numpy', 'matplotlib', 'scikit-image', 'scipy']);
+                // 演算法與畫圖程式和 CLI 共用同一份 .py（GitHub Pages 會提供這兩個檔）
+                for (const name of ['isochrone_core.py', 'isochrone_plot.py']) {
+                    let resp;
+                    try {
+                        resp = await fetch(name, { cache: 'no-cache' });
+                    } catch (e) {
+                        throw new Error(`無法載入 ${name}：請用 HTTP 開啟本頁（GitHub Pages 或 python -m http.server），file:// 不行`);
+                    }
+                    if (!resp.ok) throw new Error(`無法載入 ${name}（HTTP ${resp.status}）`);
+                    pyodide.FS.writeFile(`/home/pyodide/${name}`, await resp.text());
+                }
+                pyodide.runPython('import importlib; importlib.invalidate_caches()');
+                pyodide.runPython(document.getElementById('python-script').textContent);
                 document.getElementById('py-status').innerHTML = '<span class="text-green-600 font-bold">● Python 就緒</span>';
                 document.getElementById('btn-run').disabled = false;
-                pyodide.runPython(document.getElementById('python-script').textContent);
             } catch (err) {
-                document.getElementById('py-status').innerText = 'Python 載入失敗';
+                document.getElementById('py-status').innerText = 'Python 載入失敗：' + (err && err.message ? err.message : err);
                 console.error(err);
             }
         });
@@ -813,7 +699,8 @@ def main_process(img1, img2, start, conf):
                     mpp: config.mpp,
                     ppm: (parseFloat(document.getElementById('walk-speed').value) || 80) / config.mpp,
                     profile: document.getElementById('user-profile').value,
-                    levels: config.levels
+                    levels: config.levels,
+                    branches: document.getElementById('branch-maps').checked
                 };
 
                 // Run Python
@@ -845,6 +732,9 @@ def main_process(img1, img2, start, conf):
             setupTab('proposed', res.proposed);
             document.getElementById('img-compare').src = 'data:image/png;base64,' + res.compare;
             document.getElementById('dl-compare').onclick = () => download(res.compare, 'compare.png');
+            renderAreaTable('areas-existing', res.existing.areas);
+            renderAreaTable('areas-proposed', res.proposed.areas);
+            renderCompareStats('compare-stats', res.compare_stats);
             switchTab('tab-existing');
         }
 
@@ -903,6 +793,31 @@ def main_process(img1, img2, start, conf):
                 else if(id === 'tab-compare') tabs[2].classList.add('border-blue-600', 'bg-white');
             }
         };
+
+        // --- Statistics tables ---
+        const fmtNum = (v, d = 0) => (typeof v === 'number' && isFinite(v))
+            ? v.toLocaleString('zh-TW', { minimumFractionDigits: d, maximumFractionDigits: d }) : '—';
+
+        function renderAreaTable(id, rows) {
+            const body = rows.map(r => `<tr class="border-t"><td class="px-2 py-1">${r.level_min === 'all' ? '全部可到達' : '≤ ' + r.level_min + ' 分鐘'}</td>`
+                + `<td class="px-2 py-1 text-right font-mono">${fmtNum(r.area_m2)}</td></tr>`).join('');
+            document.getElementById(id).innerHTML = `<table class="text-xs border rounded"><thead class="bg-gray-50">`
+                + `<tr><th class="px-2 py-1 text-left">等時圈</th><th class="px-2 py-1 text-right">可到達面積 (m²)</th></tr></thead><tbody>${body}</tbody></table>`;
+        }
+
+        function renderCompareStats(id, stats) {
+            const names = {
+                new_access_m2: ['新增可到達面積', 'm²', 0], lost_access_m2: ['失去可到達面積', 'm²', 0],
+                both_reachable_m2: ['兩方案都可到達', 'm²', 0], mean_saved_min: ['平均省下', '分鐘', 2],
+                median_saved_min: ['中位數省下', '分鐘', 2]
+            };
+            const body = stats.map(([key, value]) => {
+                const m = key.match(/^area_delta_le_(.+)min_m2$/);
+                const [label, unit, d] = names[key] || (m ? [`≤ ${m[1]} 分鐘面積差`, 'm²', 0] : [key, '', 2]);
+                return `<tr class="border-t"><td class="px-2 py-1">${label}</td><td class="px-2 py-1 text-right font-mono">${fmtNum(value, d)}</td><td class="px-2 py-1 text-gray-400">${unit}</td></tr>`;
+            }).join('');
+            document.getElementById(id).innerHTML = `<table class="text-xs border rounded"><tbody>${body}</tbody></table>`;
+        }
 
         function download(b64, name) {
             const a = document.createElement('a');

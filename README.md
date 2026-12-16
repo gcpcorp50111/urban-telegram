@@ -5,6 +5,12 @@
 線上版本:https://gcpcorp50111.github.io/urban-telegram/ (跑起來較慢)
 * 下載`site_existing.jpg` 以及 `site_design.jpg` ，進入網站後於左側選取此兩個檔案。
 * 使用了**scikit-image**，以Python編程語言的開源圖像處理庫 https://github.com/scikit-image/scikit-image
+
+## 檔案結構
+* **`isochrone_core.py`**: 演算法核心(顏色分類、成本圖、最短時間圖、面積統計)，純函式，不畫圖也不讀寫檔。
+* **`isochrone_plot.py`**: 熱力圖與差異圖的畫法。
+* **`isochrone-2.py`**: 命令列版本，`python isochrone-2.py` 執行；參數都在 `USER_CONFIG`。
+* **`index.html`**: 網頁版(Pyodide)，執行時用 `fetch` 載入上面兩個 `.py`，所以網頁和命令列算出的結果完全相同。網頁必須透過 HTTP 開啟(GitHub Pages，或在本資料夾執行 `python -m http.server` 再開 http://localhost:8000)；直接雙擊用 `file://` 開會載不到 `.py`。
 ## 調整參數
 所有可調整的參數都集中在程式碼最上方的 `class USER_CONFIG` 區域。
 
@@ -36,8 +42,8 @@
 * **步速與像素速度**: 步速由 `PROFILE` 決定，圖面 px/min 會依步速與比例尺自動換算，不需手動修改。
 * **`METERS_PER_PIXEL`**: 比例尺。(真實距離/圖面像素)
 * **`STAIRS` 顏色**: 以藍色標示天橋或地下道樓梯，預設 RGB `(0, 112, 192)`。
-* **`MAX_VISUAL_TIME`**: 熱力圖最大顯示分鐘數，預設 `20`。
-* **`LEVELS`**: 等時圈分鐘數，預設 `[1, 3, 5, 8, 10, 15, 20]`，會在這些時間點畫白線。
+* **`LEVELS`**: 等時圈分鐘數，預設 `[1, 3, 5, 8, 10, 15, 20]`。熱力圖依這些級距分級上色(viridis 色表)並畫白色等時線；超過最大級距的區域顯示為淺灰。也是面積統計的級距。(原本的 `MAX_VISUAL_TIME` 已移除，最大顯示時間就是 `LEVELS` 的最大值。)
+* **`BRANCH_MAPS`**: 是否輸出每條斑馬線的分支圖(`Branch_Portal_XX.png`)，預設 `True`。分支圖只是診斷用，設為 `False` 可省下大部分執行時間；最終圖與統計不受影響。網頁版對應「輸出分支圖」勾選框。
 * **`CROSSING_MODEL`**: 斑馬線等待模型。`linear` 使用 `PENALTY_BASE + 長度(公尺) × PENALTY_FACTOR`；`signal` 依號誌計算平均等待，公式為紅燈秒數²/(2×週期秒數)，再換算為分鐘。預設 `linear`。
 * **`PENALTY_BASE`**: `linear` 模型每次橫越的起跳等待時間(分鐘)，預設 `0.5`。
 * **`PENALTY_FACTOR`**: `linear` 模型每公尺斑馬線增加的等待時間(分鐘)，預設 `0.06`。
@@ -64,7 +70,8 @@
 ### 1. 單一方案資料夾 (`folder_existing`, `folder_proposed`)
 * **`Branch_Portal_XX.png`**:一次只走一條斑馬線離開起點能走到哪裡？這能檢視單一路徑的服務範圍。
 ![分支服務範圍範例圖](https://img1.pixhost.to/images/11412/680614192_branch_portal_07.png)
-* **`FINAL_Stacked.png`**:該方案的最終綜合熱力圖。(藍/綠):步行時間短，可達性高。(黃/紅):步行時間長，可達性低。
+* **`FINAL_Stacked.png`**:該方案的最終綜合熱力圖。深紫/藍:步行時間短，可達性高。綠/黃:步行時間長；淺灰:超過最大等時圈。
+* **`areas.csv`**:各等時圈內可到達的面積。欄位 `level_min`(分鐘)、`pixels`(像素數)、`area_m2`(平方公尺 = 像素數 × `METERS_PER_PIXEL`²)。每一列是「步行時間 ≤ 該分鐘數」的累計面積；最後一列 `all` 是所有可到達的面積。
 ![最小時間疊圖範例圖](https://img1.pixhost.to/images/11412/680614247_final_stacked.png)
 
 ### 2. 設計效益比較圖 (`COMPARISON_Diff_Map.png`)
@@ -72,6 +79,17 @@
 * 藍色區域:顏色越深代表省下的時間越多。
 * 金色區域:代表原本該處走不到，設計介入後變成可達。
 * 紅色區域:通常不應出現，除非設計移除了捷徑。
+* 背景為白色。
+
+### 3. 差異統計 (`COMPARISON_stats.csv`)
+和差異圖放在同一層，欄位 `metric,value`：
+* `new_access_m2`:設計前走不到、設計後走得到的面積(平方公尺)。
+* `lost_access_m2`:設計前走得到、設計後走不到的面積。
+* `both_reachable_m2`:兩個方案都走得到的面積。
+* `mean_saved_min`、`median_saved_min`:兩個方案都走得到的地方，平均與中位數省下的分鐘數(設計前 − 設計後，正值代表變快)。
+* `area_delta_le_<L>min_m2`:每個等時圈 L 分鐘內可到達面積的差(設計後 − 設計前)。
+
+執行結束時終端機會印出兩個方案的面積表和上述差異摘要；網頁版在結果分頁顯示同樣的表格。
 ![設計效益範例圖](https://img1.pixhost.to/images/11412/680614645_comparison_diff_map.png)
 ## 錯誤排查
 
